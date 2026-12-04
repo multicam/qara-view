@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "sha": "a219b6f2164587ccc6e53134f844ba1377fbd0fe",
+  "measured_at": "2026-12-04T22:06:49Z",
+  "checks": [
+    {
+      "name": "typecheck",
+      "command": [
+        "bun",
+        "run",
+        "check:types"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "check:lint",
+      "command": [
+        "bun",
+        "run",
+        "check:lint"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "tests",
+      "command": [
+        "bun",
+        "run",
+        "test"
+      ],
+      "exit": 0,
+      "passed": 36,
+      "failed": 0
+    }
+  ]
+}

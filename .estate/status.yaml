@@ -1,0 +1,20 @@
+schema: 1
+identity:
+  name: qara-view
+  purpose: Browser canvas that saves tldraw views as named JSON documents
+  owner: maintainer
+  category: qara
+  stage: maintenance
+state:
+  status: Done
+  headline: Shipped; local-only tool with known exposure risks (see critique)
+  as_of: 2026-12-05
+now: []
+next:
+  - { item: "Bind the API to 127.0.0.1 or add auth", trigger: "Before any non-local use" }
+links:
+  plans: null
+  debt: null
+  decisions: null
+  specs: prd.json
+  runbook: README.md
