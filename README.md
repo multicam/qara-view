@@ -20,8 +20,8 @@
 
 | Measured | Result | At |
 |---|---|---|
-| Typecheck | not measured | — |
-| Tests | not measured | — |
+| Typecheck | pass | 2fe1c93f · 2026-12-04 |
+| Tests | 36 passed · 0 failed | 2fe1c93f · 2026-12-04 |
 | Debt | no register | — |
 | Decisions | no index | — |
 | Pins | none | bun.lock |
