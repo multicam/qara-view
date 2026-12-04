@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sha": "2fe1c93fa8909dc7ed4e230db684a36b7636bf33",
-  "measured_at": "2026-12-04T21:50:19Z",
+  "sha": "a219b6f2164587ccc6e53134f844ba1377fbd0fe",
+  "measured_at": "2026-12-04T22:06:49Z",
   "checks": [
     {
       "name": "typecheck",
