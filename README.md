@@ -6,8 +6,8 @@
 | **qara-view** | **Done** · as of 2026-12-05 |
 |---|---|
 | Purpose | Browser canvas that saves tldraw views as named JSON documents |
-| Owner · category · stage | JM · qara · maintenance |
-| Headline | Canvas and Bun server shipped; no open PRs, debt register or plans |
+| Owner · category · stage | maintainer · qara · maintenance |
+| Headline | Shipped; local-only tool with known exposure risks (see critique) |
 | Links | [specs](prd.json) · [runbook](README.md) |
 
 | Now | State | Waits on | Link |
@@ -16,7 +16,7 @@
 
 | Next | Trigger |
 |---|---|
-| — | — |
+| Bind the API to 127.0.0.1 or add auth | Before any non-local use |
 
 | Measured | Result | At |
 |---|---|---|
@@ -52,16 +52,21 @@ flowchart TB
   app --> tl[tldraw canvas]
   app --> vs[useViewState hook]
   app --> ctx[view-context]
+  ctx -.->|type only| vs
   app -->|loadView| persist[persistence.ts]
-  app -->|EventSource /events| srv
-  tl --> save[SaveToolbar]
-  tl --> info[InfoPanel]
+  app -->|EventSource /events| srv[server.ts]
+  tl -->|TLComponents slot injection| save[SaveToolbar]
+  tl -->|TLComponents slot injection| info[InfoPanel]
   save --> persist
   save --> ctx
   info --> ctx
+  info -->|GET /health| srv
   vs --> persist
-  persist -->|fetch /api| srv[server.ts]
+  persist -->|fetch /api| srv
   srv --> views[(Views directory)]
+  srv -->|static files, SPA fallback| dist[(dist/)]
+  vite[Vite dev proxy] -->|/api, /events, /health| srv
+  guard[scripts/check-architecture.ts] -->|fails imports of App.tsx| app
 ```
 
 ### Main flow: save a view
@@ -78,8 +83,10 @@ sequenceDiagram
   P->>S: POST /api/save
   S->>D: write name.json
   S-->>P: ok and savedAt
-  S-->>U: SSE event with name and savedAt
+  S-->>U: SSE event to every client
+  Note over U: a client skips the echo of its own save
   T->>P: saveScreenshot(filename, png)
+  Note over T: skipped when the canvas is empty
   P->>S: POST /api/screenshot
   S->>D: write name.png
 ```
@@ -88,11 +95,16 @@ sequenceDiagram
 
 | Area | Strength | Risk | Trade-off chosen | Debt id | Revisit when |
 |---|---|---|---|---|---|
-| API exposure | One small server with no auth surface to configure | Any web page can write views: CORS allows every origin, server.ts:36-40 | Local-tool posture, no auth | — | The server is bound to a non-local host |
-| Module layering | check-architecture.ts fails a reverse import of App.tsx | The guard scans literal imports only, scripts/check-architecture.ts:1-7 | Cheap static scan over a runtime check | — | A dynamic loader appears in src |
+| API exposure | One small server with few moving parts | Listens on all interfaces, no auth, CORS *, server.ts:36-72 | Intended for local use only | — | Now: bind to 127.0.0.1 or add auth |
+| Import guard | Catches static and dynamic imports, require and createRequire | Misses computed or aliased specifiers, scripts/check-architecture.ts:1-7 | Cheap static scan over a runtime check | — | A computed loader appears in src |
+| Rename overwrite | Writes the new file before removing the old one | Overwrites an existing target unchecked, server.ts:158-170 | Last write wins | — | A user loses a view to a rename |
+| Save overwrite | One plain JSON write per save | Overwrites in place, no backup, not atomic, server.ts:88-96 | Simple writes | — | A crash or bad save loses a view |
+| Rename atomicity | Old file removed only after the new write | Not atomic, and the PNG is orphaned, server.ts:170-179 | Screenshot stays under the old name | — | A user reports a lost screenshot |
+| Filenames | Sanitising blocks path separators | Lossy mapping can collide two names, server.ts:42-44 | Replace unsafe characters with underscore | — | Two views collide in use |
 | Version save | v+ writes the next version file in one click | A failed save leaves the version advanced, SaveToolbar.tsx:39-52 | Optimistic local state | — | A failed v+ costs a user a version number |
 | Dev ports | Vite and the API start with one command | The proxy hard-codes port 7201, so a custom PORT breaks dev, vite.config.ts:8-10 | Fixed port, documented in README Quickstart | — | A second API instance is needed |
 | Storage | Plain JSON and PNG files are easy to read and back up | Screenshot is a second request and fires no SSE event, server.ts:103-117 | Separate PNG upload that never blocks the save | — | A view must show its screenshot live |
+| Tests | Server and persistence logic have tests | No UI tests: SaveToolbar, InfoPanel, SSE, screenshot; tests/ has two files | Server tests only | — | A UI regression ships |
 <!-- /estate:architecture -->
 
 A browser canvas for **views**. Draw on a [tldraw](https://tldraw.dev) canvas, save your work by
@@ -149,17 +161,11 @@ runs the architecture check (only `src/main.tsx` may import `src/App.tsx`), Biom
 
 ## Status card
 
-The card and architecture block under the title are generated from `.estate/status.yaml` and
-`.estate/architecture.md` by `csf-docs status` (wove-design/csf-docs; the repo is private, so
-qara-view takes no dependency on it and no commit hook runs it). Regenerate by hand before each
-commit that changes a source:
-
-```sh
-bun <csf-docs checkout>/bin/csf-docs.ts status --root .
-```
-
-Run it with the two source files staged (`git add .estate`); the verb reads tracked bytes. The
-csf-research roll-up checks the card against its sources.
+The status card and architecture block under the title are maintainer-only and may lag the code.
+They are generated from `.estate/status.yaml` and `.estate/architecture.md` by the status-card
+generator (maintainer tooling, not public). No dependency or commit hook runs it, so the
+maintainer regenerates the card by hand, with the two source files staged, before each commit
+that changes a source.
 
 ## API
 
@@ -180,7 +186,6 @@ A views directory holds:
 - `<name>.json` — `{ name, savedAt, document }`
 - `<name>-v<N>.json` — a numbered version of `<name>`
 - `<name>.png` — the screenshot captured with a save; version saves write `<name>-v<N>.png`
-- `<old>.json.bak` — the previous document a rename leaves behind; a rename does not rename the
-  screenshot
+- a rename does not rename the screenshot
 
 Filenames are sanitized: `/ \ : * ? " < > |` become `_`.
