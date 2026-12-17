@@ -8,8 +8,9 @@ identity:
 state:
   status: Done
   headline: Shipped; local-only tool with known exposure risks (see critique)
-  as_of: 2026-12-17
-now: []
+  as_of: 2026-12-18
+now:
+  - { item: "Retire dependency pins and verify fresh lockless installs", state: "In verification", waits_on: "PR review", link: null }
 next:
   - { item: "Bind the API to 127.0.0.1 or add auth", trigger: "Before any non-local use" }
 links:
