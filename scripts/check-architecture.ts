@@ -7,7 +7,9 @@
  */
 import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
-import ts from 'typescript'
+import { API, type Checker, formatDiagnostics } from 'typescript/async'
+import { type Expression, type Identifier, type Node, type SourceFile, type StringLiteralLikeNode, SyntaxKind } from 'typescript/ast'
+import * as ast from 'typescript/ast/is'
 
 const supportedExtensions = new Set([
   '.ts',
@@ -98,34 +100,35 @@ function sourceModules(
   return result
 }
 
-function isLocallyBoundRequire(
-  identifier: ts.Identifier,
-  sourceFile: ts.SourceFile,
-  checker: ts.TypeChecker,
-): boolean {
-  const symbol = checker.getSymbolAtLocation(identifier)
-  const localDeclarations = symbol?.declarations?.filter(
-    (declaration) => declaration.getSourceFile() === sourceFile,
-  )
-  if (localDeclarations === undefined || localDeclarations.length === 0) return false
-
-  return !localDeclarations.some(
-    (declaration) =>
-      ts.isVariableDeclaration(declaration) &&
+async function isLocallyBoundRequire(
+  identifier: Identifier,
+  sourceFile: SourceFile,
+  checker: Checker,
+): Promise<boolean> {
+  const symbol = await checker.getSymbolAtLocation(identifier)
+  let hasLocalDeclaration = false
+  for (const handle of symbol?.declarations ?? []) {
+    const declaration = await handle.resolve()
+    if (declaration?.getSourceFile().fileName !== sourceFile.fileName) continue
+    hasLocalDeclaration = true
+    if (
+      ast.isVariableDeclaration(declaration) &&
       declaration.initializer !== undefined &&
-      ts.isCallExpression(declaration.initializer) &&
-      isCreateRequireReference(declaration.initializer.expression, sourceFile),
-  )
+      ast.isCallExpression(declaration.initializer) &&
+      isCreateRequireReference(declaration.initializer.expression, sourceFile)
+    ) return false
+  }
+  return hasLocalDeclaration
 }
 
-function isCreateRequireModule(specifier: ts.Expression): boolean {
-  return ts.isStringLiteralLike(specifier) &&
+function isCreateRequireModule(specifier: Expression): boolean {
+  return ast.isStringLiteralLikeNode(specifier) &&
     (specifier.text === 'node:module' || specifier.text === 'module')
 }
 
-function isCreateRequireReference(expression: ts.Expression, sourceFile: ts.SourceFile): boolean {
+function isCreateRequireReference(expression: Expression, sourceFile: SourceFile): boolean {
   for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !isCreateRequireModule(statement.moduleSpecifier)) {
+    if (!ast.isImportDeclaration(statement) || !isCreateRequireModule(statement.moduleSpecifier)) {
       continue
     }
 
@@ -133,8 +136,8 @@ function isCreateRequireReference(expression: ts.Expression, sourceFile: ts.Sour
     if (bindings === undefined) continue
 
     if (
-      ts.isNamedImports(bindings) &&
-      ts.isIdentifier(expression) &&
+      ast.isNamedImports(bindings) &&
+      ast.isIdentifier(expression) &&
       bindings.elements.some(
         (element) =>
           element.name.text === expression.text &&
@@ -145,9 +148,9 @@ function isCreateRequireReference(expression: ts.Expression, sourceFile: ts.Sour
     }
 
     if (
-      ts.isNamespaceImport(bindings) &&
-      ts.isPropertyAccessExpression(expression) &&
-      ts.isIdentifier(expression.expression) &&
+      ast.isNamespaceImport(bindings) &&
+      ast.isPropertyAccessExpression(expression) &&
+      ast.isIdentifier(expression.expression) &&
       expression.expression.text === bindings.name.text &&
       expression.name.text === 'createRequire'
     ) {
@@ -158,78 +161,60 @@ function isCreateRequireReference(expression: ts.Expression, sourceFile: ts.Sour
   return false
 }
 
-function literalDependency(
-  node: ts.Node,
-  sourceFile: ts.SourceFile,
-  checker: ts.TypeChecker,
-): ts.StringLiteralLike | undefined {
+interface Dependency {
+  specifier: StringLiteralLikeNode
+  requireBinding?: Identifier
+}
+
+function literalDependency(node: Node): Dependency | undefined {
   if (
-    (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+    (ast.isImportDeclaration(node) || ast.isExportDeclaration(node)) &&
     node.moduleSpecifier !== undefined &&
-    ts.isStringLiteralLike(node.moduleSpecifier)
+    ast.isStringLiteralLikeNode(node.moduleSpecifier)
   ) {
-    return node.moduleSpecifier
+    return { specifier: node.moduleSpecifier }
   }
 
   if (
-    ts.isImportEqualsDeclaration(node) &&
-    ts.isExternalModuleReference(node.moduleReference) &&
+    ast.isImportEqualsDeclaration(node) &&
+    ast.isExternalModuleReference(node.moduleReference) &&
     node.moduleReference.expression !== undefined &&
-    ts.isStringLiteralLike(node.moduleReference.expression)
+    ast.isStringLiteralLikeNode(node.moduleReference.expression)
   ) {
-    return node.moduleReference.expression
+    return { specifier: node.moduleReference.expression }
   }
 
   if (
-    ts.isImportTypeNode(node) &&
-    ts.isLiteralTypeNode(node.argument) &&
-    ts.isStringLiteralLike(node.argument.literal)
+    ast.isImportTypeNode(node) &&
+    ast.isLiteralTypeNode(node.argument) &&
+    ast.isStringLiteralLikeNode(node.argument.literal)
   ) {
-    return node.argument.literal
+    return { specifier: node.argument.literal }
   }
 
-  if (ts.isCallExpression(node)) {
+  if (ast.isCallExpression(node)) {
     const argument = node.arguments[0]
-    if (
-      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        (ts.isIdentifier(node.expression) &&
-          node.expression.text === 'require' &&
-          !isLocallyBoundRequire(node.expression, sourceFile, checker))) &&
-      argument !== undefined &&
-      ts.isStringLiteralLike(argument)
-    ) {
-      return argument
+    if (argument === undefined || !ast.isStringLiteralLikeNode(argument)) return undefined
+    if (node.expression.kind === SyntaxKind.ImportKeyword) return { specifier: argument }
+    if (ast.isIdentifier(node.expression) && node.expression.text === 'require') {
+      return { specifier: argument, requireBinding: node.expression }
     }
   }
 
   return undefined
 }
 
-function dependencies(
-  sourceFile: ts.SourceFile,
-  checker: ts.TypeChecker,
-): ts.StringLiteralLike[] {
-  const found: ts.StringLiteralLike[] = []
+function dependencies(sourceFile: SourceFile): Dependency[] {
+  const found: Dependency[] = []
 
-  function visit(node: ts.Node): void {
-    const dependency = literalDependency(node, sourceFile, checker)
+  function visit(node: Node): void {
+    const dependency = literalDependency(node)
     if (dependency !== undefined) found.push(dependency)
-    ts.forEachChild(node, visit)
+    node.forEachChild(visit)
   }
 
   visit(sourceFile)
   return found
-}
-
-function canonicalPath(filePath: string): string {
-  const absolutePath = resolve(filePath)
-  const normalizedPath = realpathSync.native(absolutePath)
-  return ts.sys.useCaseSensitiveFileNames ? normalizedPath : normalizedPath.toLowerCase()
-}
-
-function normalizedPath(filePath: string): string {
-  const absolutePath = resolve(filePath)
-  return ts.sys.useCaseSensitiveFileNames ? absolutePath : absolutePath.toLowerCase()
 }
 
 function specifierForTypeScript(specifier: string, importer: string): string {
@@ -245,89 +230,58 @@ function displayPath(filePath: string): string {
   return relative(process.cwd(), filePath).split(sep).join('/')
 }
 
-const configPath = ts.findConfigFile(process.cwd(), ts.sys.fileExists, 'tsconfig.json')
-if (configPath === undefined) {
-  console.error('Architecture check failed: tsconfig.json was not found')
-  process.exit(1)
-}
-
-const configFile = ts.readConfigFile(configPath, ts.sys.readFile)
-if (configFile.error !== undefined) {
-  console.error(ts.formatDiagnostic(configFile.error, {
-    getCanonicalFileName: (fileName) => fileName,
-    getCurrentDirectory: ts.sys.getCurrentDirectory,
-    getNewLine: () => ts.sys.newLine,
-  }))
-  process.exit(1)
-}
-
-const parsedConfig = ts.parseJsonConfigFileContent(
-  configFile.config,
-  ts.sys,
-  dirname(configPath),
-  undefined,
-  configPath,
-)
-if (parsedConfig.errors.length > 0) {
-  console.error(ts.formatDiagnostics(parsedConfig.errors, {
-    getCanonicalFileName: (fileName) => fileName,
-    getCurrentDirectory: ts.sys.getCurrentDirectory,
-    getNewLine: () => ts.sys.newLine,
-  }))
-  process.exit(1)
-}
-
-const srcRoot = resolve(process.cwd(), 'src')
-const canonicalSourceRoot = canonicalPath(srcRoot)
-const applicationRoot = canonicalPath(resolve(srcRoot, 'App.tsx'))
-const allowedImporter = normalizedPath(resolve(srcRoot, 'main.tsx'))
-const violations: Array<{ importer: string; specifier: string }> = []
-const sourceScan = sourceModules(srcRoot, canonicalSourceRoot)
-
-if (sourceScan.errors.length > 0) {
-  for (const error of sourceScan.errors) console.error(`Architecture check failed: ${error}`)
-  process.exit(1)
-}
-
-const program = ts.createProgram({
-  rootNames: [...new Set([...parsedConfig.fileNames, ...sourceScan.modules])],
-  options: parsedConfig.options,
-})
-const checker = program.getTypeChecker()
-
-for (const importer of sourceScan.modules) {
-  if (normalizedPath(importer) === allowedImporter) continue
-
-  const sourceFile = program.getSourceFile(importer)
-  if (sourceFile === undefined) {
-    console.error(`Architecture check failed: TypeScript could not parse ${displayPath(importer)}`)
-    process.exit(1)
+async function checkArchitecture(): Promise<number> {
+  // The native compiler's synchronous pipe transport requires Node internals.
+  await using api = new API({ cwd: process.cwd() })
+  const configPath = resolve(process.cwd(), 'tsconfig.json')
+  const config = await api.parseConfigFile(configPath)
+  if (config.errors.length > 0) {
+    console.error(formatDiagnostics(config.errors, api))
+    return 1
   }
 
-  for (const dependency of dependencies(sourceFile, checker)) {
-    const resolution = ts.resolveModuleName(
-      specifierForTypeScript(dependency.text, importer),
-      importer,
-      parsedConfig.options,
-      ts.sys,
-    ).resolvedModule
+  const srcRoot = resolve(process.cwd(), 'src')
+  const sourceScan = sourceModules(srcRoot, realpathSync.native(srcRoot))
+  if (sourceScan.errors.length > 0) {
+    for (const error of sourceScan.errors) console.error(`Architecture check failed: ${error}`)
+    return 1
+  }
 
-    if (
-      resolution !== undefined &&
-      canonicalPath(resolution.resolvedFileName) === applicationRoot
-    ) {
-      violations.push({ importer: displayPath(importer), specifier: dependency.text })
+  const applicationRoot = api.getCanonicalFileName(realpathSync.native(resolve(srcRoot, 'App.tsx')))
+  const allowedImporter = api.getCanonicalFileName(resolve(srcRoot, 'main.tsx'))
+  const roots = [...new Set([...config.fileNames, ...sourceScan.modules])]
+  await using program = await api.createProgram(roots, config.options)
+  await using resolver = await api.createModuleResolver(config.options)
+  const checker = program.getProject().checker
+  let valid = true
+
+  for (const importer of sourceScan.modules) {
+    if (api.getCanonicalFileName(importer) === allowedImporter) continue
+
+    const sourceFile = await program.getSourceFile(importer)
+    if (sourceFile === undefined) {
+      console.error(`Architecture check failed: TypeScript could not parse ${displayPath(importer)}`)
+      return 1
+    }
+
+    for (const { specifier, requireBinding } of dependencies(sourceFile)) {
+      if (requireBinding !== undefined && await isLocallyBoundRequire(requireBinding, sourceFile, checker)) continue
+      const { resolvedModule } = await resolver.resolveModuleName(
+        specifierForTypeScript(specifier.text, importer),
+        dirname(importer),
+      )
+      if (
+        resolvedModule &&
+        api.getCanonicalFileName(realpathSync.native(resolvedModule.resolvedFileName)) === applicationRoot
+      ) {
+        console.error(`Architecture violation: ${displayPath(importer)} must not depend on ${specifier.text} (src/App.tsx)`)
+        valid = false
+      }
     }
   }
+
+  if (valid) console.log('Architecture check passed: only src/main.tsx depends on src/App.tsx')
+  return valid ? 0 : 1
 }
 
-if (violations.length > 0) {
-  for (const violation of violations) {
-    console.error(
-      `Architecture violation: ${violation.importer} must not depend on ${violation.specifier} (src/App.tsx)`,
-    )
-  }
-  process.exit(1)
-}
-
-console.log('Architecture check passed: only src/main.tsx depends on src/App.tsx')
+process.exitCode = await checkArchitecture()

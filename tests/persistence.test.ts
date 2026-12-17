@@ -40,15 +40,22 @@ async function load(name: string) {
 }
 
 describe('round-trip persistence', () => {
-  it('loads each document into the real tldraw store and round-trips its snapshot', async () => {
+  it('migrates legacy documents in the real tldraw store and round-trips each snapshot', async () => {
     const { createTLStore, defaultShapeUtils, loadSnapshot } = await import('tldraw')
     for (const [name, document] of Object.entries({ empty, flow, wireframe })) {
       const store = createTLStore({ shapeUtils: defaultShapeUtils })
       // JSON imports widen literal types; tldraw validates the records on load.
       loadSnapshot(store, document as unknown as TLStoreSnapshot)
       const snapshot = store.getStoreSnapshot()
-      expect(Object.keys(snapshot.store).length).toBe(Object.keys(document.store).length)
-      expect(snapshot.store).toEqual(document.store)
+      // Keep the fixtures in their original format to exercise the editor's migrations.
+      const expected = Object.fromEntries(Object.entries(document.store).map(([id, record]) => {
+        if (record.typeName === 'shape' && 'type' in record) {
+          if (record.type === 'geo') return [id, { ...record, props: { ...record.props, flipX: false, flipY: false } }]
+          if (record.type === 'note') return [id, { ...record, props: { ...record.props, fontSizeAdjustment: 1, textLastEditedBy: null } }]
+        }
+        return [id, record]
+      }))
+      expect(snapshot.store).toEqual(expected)
       expect((await save(`store-${name}`, snapshot)).status).toBe(200)
       const loaded = await load(`store-${name}`)
       expect(loaded.document).toEqual(snapshot)
